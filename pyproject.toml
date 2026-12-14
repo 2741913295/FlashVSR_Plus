@@ -15,6 +15,9 @@ requires-python = ">=3.10"
 # installation when installed by a host application such as ComfyUI.
 dependencies = []
 
+[tool.setuptools]
+py-modules = ["opt7_policy"]
+
 [tool.setuptools.packages.find]
 include = ["inference*", "model_io*", "models*", "flashvsr_plus*"]
 

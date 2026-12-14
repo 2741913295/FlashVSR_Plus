@@ -124,6 +124,90 @@ def _stream_block_sparse_fwd(
     tl.store(o_ptrs, out)
 
 
+@triton.jit
+def _stream_block_sparse_fwd_fast(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    row_counts,
+    col_idx,
+    out_ptr,
+    stride_q_bh,
+    stride_q_block,
+    stride_q_token,
+    stride_q_dim,
+    stride_k_bh,
+    stride_k_block,
+    stride_k_token,
+    stride_k_dim,
+    stride_v_bh,
+    stride_v_block,
+    stride_v_token,
+    stride_v_dim,
+    stride_o_bh,
+    stride_o_block,
+    stride_o_token,
+    stride_o_dim,
+    q_blocks,
+    key_blocks,
+    row_stride,
+    col_stride,
+    qk_scale_log2,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Near-lossless fast variant using hardware exp2 and BLOCK_N=64."""
+    pid = tl.program_id(0)
+    tiles_per_query = 128 // BLOCK_M
+    q_block = pid % q_blocks
+    tile = (pid // q_blocks) % tiles_per_query
+    bh = pid // (q_blocks * tiles_per_query)
+
+    offs_m = tl.max_contiguous(tl.arange(0, BLOCK_M), BLOCK_M)
+    offs_m = tile * BLOCK_M + offs_m
+    offs_d = tl.max_contiguous(tl.arange(0, HEAD_DIM), HEAD_DIM)
+    tl.multiple_of(offs_d, 16)
+
+    q_base = q_ptr + bh * stride_q_bh + q_block * stride_q_block
+    q_ptrs = q_base + offs_m[:, None] * stride_q_token + offs_d[None, :] * stride_q_dim
+    q = tl.load(q_ptrs)
+
+    m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+    count = tl.load(row_counts + bh * row_stride + q_block)
+    col_base = col_idx + bh * q_blocks * col_stride + q_block * col_stride
+
+    for selected in tl.range(0, count):
+        k_block = tl.load(col_base + selected)
+        k_base = k_ptr + bh * stride_k_bh + k_block * stride_k_block
+        v_base = v_ptr + bh * stride_v_bh + k_block * stride_v_block
+
+        for n_start in tl.static_range(0, 128, BLOCK_N):
+            offs_n = n_start + tl.arange(0, BLOCK_N)
+            k = tl.load(
+                k_base + offs_n[:, None] * stride_k_token + offs_d[None, :] * stride_k_dim
+            )
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_v_token + offs_d[None, :] * stride_v_dim
+            )
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(qk - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v).to(tl.float32)
+            m_i = m_new
+
+    out = acc / l_i[:, None]
+    o_base = out_ptr + bh * stride_o_bh + q_block * stride_o_block
+    o_ptrs = o_base + offs_m[:, None] * stride_o_token + offs_d[None, :] * stride_o_dim
+    tl.store(o_ptrs, out)
+
+
 def stream_block_sparse_attention(
     q_windows: torch.Tensor,
     k_windows: torch.Tensor,
@@ -135,6 +219,7 @@ def stream_block_sparse_attention(
     block_n: int = 128,
     num_warps: int | None = None,
     num_stages: int = 2,
+    fast_math: bool = False,
 ) -> torch.Tensor:
     """Run FlashVSR stream block-sparse attention.
 
@@ -170,26 +255,51 @@ def stream_block_sparse_attention(
     out = torch.empty_like(q)
 
     grid = (batch * heads * query_blocks * (BLOCK_TOKENS // block_m),)
-    _stream_block_sparse_fwd[grid](
-        q,
-        k,
-        v,
-        row_counts,
-        col_idx,
-        out,
-        *q.stride(),
-        *k.stride(),
-        *v.stride(),
-        *out.stride(),
-        query_blocks,
-        key_blocks,
-        query_blocks,
-        key_blocks,
-        1.0 / math.sqrt(head_dim),
-        HEAD_DIM=head_dim,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    if fast_math:
+        fast_bn = 64 if block_m == 128 and block_n == 128 else block_n
+        _stream_block_sparse_fwd_fast[grid](
+            q,
+            k,
+            v,
+            row_counts,
+            col_idx,
+            out,
+            *q.stride(),
+            *k.stride(),
+            *v.stride(),
+            *out.stride(),
+            query_blocks,
+            key_blocks,
+            query_blocks,
+            key_blocks,
+            (1.0 / math.sqrt(head_dim)) * 1.4426950408889634,
+            HEAD_DIM=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=fast_bn,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    else:
+        _stream_block_sparse_fwd[grid](
+            q,
+            k,
+            v,
+            row_counts,
+            col_idx,
+            out,
+            *q.stride(),
+            *k.stride(),
+            *v.stride(),
+            *out.stride(),
+            query_blocks,
+            key_blocks,
+            query_blocks,
+            key_blocks,
+            1.0 / math.sqrt(head_dim),
+            HEAD_DIM=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return out.reshape(batch, heads, query_blocks, BLOCK_TOKENS, head_dim)

@@ -34,6 +34,7 @@ def model_paths_for_mode(root: Path, mode: str, ckpt_dir: str | Path | None = No
         dit=str(directory / "dit.safetensors"),
         lq_projection=str(directory / "lq_proj_in.safetensors"),
         context=str(root / "prompt_tensor/posi_prompt.pth"),
+        vae=str(root / "ckpts/Wan2.1_VAE.pth"),
         tiny_decoder=str(root / "ckpts/TCDecoder.ckpt"),
     )
 
@@ -43,6 +44,7 @@ def stream_config_for_mode(
     *,
     device: str = "cuda:0",
     seed: int = 1,
+    decoder_kind: str = "tiny",
     decode_every: int | str = "auto",
     tiny_decoder_mode: str = "auto",
     tiny_decoder_channels_last: bool = True,
@@ -56,6 +58,7 @@ def stream_config_for_mode(
     color_correction: bool = False,
     color_correction_levels: int = 5,
     color_correction_chunk_size: int = 16,
+    fast_math: bool = False,
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -93,7 +96,7 @@ def stream_config_for_mode(
             "always" if use_turbo and offload_original_cache else cache_offload_mode
         ),
         decoder=DecoderConfig(
-            kind="tiny",
+            kind=decoder_kind,
             tiny_decoder_parallel_mode=tiny_decoder_mode,
             tiny_decoder_channels_last=tiny_decoder_channels_last,
             decode_every=decode_every,
@@ -112,4 +115,5 @@ def stream_config_for_mode(
         seed=seed,
         dtype="bf16",
         device=device,
+        fast_math=fast_math,
     )

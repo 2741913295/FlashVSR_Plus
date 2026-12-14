@@ -37,6 +37,8 @@ class AttentionRuntime:
     stream_compact_cache: bool = False
     stream_write_cache: bool = True
     stream_release_workspaces: bool = False
+    previous_kv_download: torch.cuda.Event | None = None
+    fast_math: bool = False
 
 
 class RMSNorm(nn.Module):
@@ -45,7 +47,16 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, fast_math: bool = False) -> torch.Tensor:
+        if (
+            fast_math
+            and x.is_cuda
+            and x.is_contiguous()
+            and x.dtype == self.weight.dtype == torch.bfloat16
+        ):
+            from .opt7_kernels import rms
+
+            return rms(x, self.weight, self.eps)
         value = x.float()
         value = value * torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return value.to(dtype=x.dtype) * self.weight
@@ -78,6 +89,8 @@ class DenseSelfAttention(nn.Module):
         self.o = nn.Linear(dim, dim)
         self.norm_q = RMSNorm(dim, eps)
         self.norm_k = RMSNorm(dim, eps)
+        self.norm_q.stream_fusion = True
+        self.norm_k.stream_fusion = True
 
     def _heads(self, x: torch.Tensor) -> torch.Tensor:
         batch, tokens, _ = x.shape
@@ -110,12 +123,12 @@ class DenseSelfAttention(nn.Module):
         """Dense attention over the current chunk and its bounded KV history."""
         frames, height, width = runtime.token_shape
         q = apply_rope_3d(
-            self._heads(self.norm_q(self.q(x))),
+            self._heads(self.norm_q(self.q(x), fast_math=runtime.fast_math)),
             runtime.token_shape,
             temporal_offset=runtime.temporal_offset,
         )
         k = apply_rope_3d(
-            self._heads(self.norm_k(self.k(x))),
+            self._heads(self.norm_k(self.k(x), fast_math=runtime.fast_math)),
             runtime.token_shape,
             temporal_offset=runtime.temporal_offset,
         )
@@ -198,12 +211,12 @@ class BlockSparseSelfAttention(DenseSelfAttention):
                 f"stream token shape {runtime.token_shape} must be divisible by {window}"
             )
         q = apply_rope_3d(
-            self._heads(self.norm_q(self.q(x))),
+            self._heads(self.norm_q(self.q(x), fast_math=runtime.fast_math)),
             runtime.token_shape,
             temporal_offset=runtime.temporal_offset,
         )
         k = apply_rope_3d(
-            self._heads(self.norm_k(self.k(x))),
+            self._heads(self.norm_k(self.k(x), fast_math=runtime.fast_math)),
             runtime.token_shape,
             temporal_offset=runtime.temporal_offset,
         )
@@ -217,8 +230,12 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             del q, k, v
         if use_cache and runtime.stream_cache is not None:
             cache_k, cache_v = runtime.stream_cache
-            k_windows = torch.cat([cache_k.to(k_windows), k_windows], dim=2)
-            v_windows = torch.cat([cache_v.to(v_windows), v_windows], dim=2)
+            if cache_k.device != k_windows.device or cache_k.dtype != k_windows.dtype:
+                cache_k = cache_k.to(k_windows)
+            if cache_v.device != v_windows.device or cache_v.dtype != v_windows.dtype:
+                cache_v = cache_v.to(v_windows)
+            k_windows = torch.cat([cache_k, k_windows], dim=2)
+            v_windows = torch.cat([cache_v, v_windows], dim=2)
         spatial = grid_shape[1] * grid_shape[2]
         ratio = self.config.sparse.topk_ratio or 2.0
         topk = runtime.stream_topk
@@ -260,6 +277,7 @@ class BlockSparseSelfAttention(DenseSelfAttention):
                 layout.block_mask,
                 ensure_nonempty=False,
                 block_m=runtime.stream_block_m,
+                fast_math=runtime.fast_math,
             )
         else:
             output = run_attention(
@@ -274,6 +292,10 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         output = reverse_heads(output, runtime.token_shape, window, padded_shape)
         next_cache = None
         if use_cache and runtime.stream_write_cache and runtime.stream_compact_cache:
+            # Delay allocation of the next compact GPU pair only if the previous
+            # pair is still in use by DMA. The attention launches above may overlap it.
+            if runtime.previous_kv_download is not None and not runtime.previous_kv_download.query():
+                runtime.previous_kv_download.synchronize()
             # The layout retains a contiguous suffix of complete temporal grids.
             # Clone into compact storage: a view would retain the entire KV cat.
             keep = layout.cache_indices.shape[2]

@@ -1,8 +1,19 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import torch
+
+
+@lru_cache(maxsize=1)
+def _rotary_tables(shape, dim, offset, device):
+    angles = rope_angles_3d(shape, dim, device, temporal_offset=offset).double()
+    return angles.cos(), angles.sin()
+
+
+def clear_rotary_tables_cache() -> None:
+    _rotary_tables.cache_clear()
 
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
@@ -57,6 +68,11 @@ def apply_rope_3d(
     *,
     temporal_offset: int = 0,
 ) -> torch.Tensor:
+    if (x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 4
+            and x.shape[-1] % 2 == 0 and x.shape[-2] == math.prod(shape) and x.numel()):
+        from .opt7_kernels import rope
+
+        return rope(x, *_rotary_tables(shape, x.shape[-1], temporal_offset, x.device))
     angles = rope_angles_3d(
         shape, x.shape[-1], x.device, temporal_offset=temporal_offset
     ).to(dtype=torch.float64)

@@ -1,10 +1,55 @@
+# Python / Packaging
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
 .venv/
+venv/
+build/
+dist/
+*.egg-info/
+*.egg-info
+*.whl
+
+# IDE / Assistant / Local Tools
+.vscode/
+.idea/
+.workbuddy/
+.claude/
+.gemini/
+.nk
+.nk~
+*.nk
+*.nk~
+
+# Checkpoints & Weights (keep directory placeholder & prompt_tensor)
 ckpts/*
 !ckpts/.gitkeep
+!ckpts/README.md
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+!prompt_tensor/posi_prompt.pth
+*.bin
+
+# Inference Outputs, Logs, Benchmarks & Scratch
+output/
 outputs/
 tests/
+triton_cache/
+*.log
+*.csv
+*.pdf
+!assets/*.pdf
+*.png
+!assets/*.png
+*.mp4
+!examples/*.mp4
+
+# Third-party build artifacts
 operators/Block-Sparse-Attention
-*.egg-info
+
+# OS
+.DS_Store
+Thumbs.db

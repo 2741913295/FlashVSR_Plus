@@ -20,4 +20,5 @@ def build_decoder(config: DecoderConfig, module):
         parallel=False,
         parallel_mode=config.tiny_decoder_parallel_mode,
         channels_last=config.tiny_decoder_channels_last,
+        preallocate_cpu_output=config.preallocate_cpu_output,
     )

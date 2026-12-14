@@ -427,10 +427,7 @@ def build_stream_sparse_layout(
     # so the production attention wrapper can skip cloning/scanning the mask
     # again on every layer.
     empty = ~block_mask.any(dim=-1, keepdim=True)
-    if empty.any():
-        first_candidate = candidates.to(torch.int32).argmax(dim=-1, keepdim=True)
-        fallback = torch.zeros_like(block_mask).scatter_(-1, first_candidate, True)
-        block_mask = torch.where(empty, fallback, block_mask)
+    block_mask = _fill_empty_stream_rows(block_mask, candidates, empty)
     keep = min(
         max(int(cache_temporal_groups), 1) * spatial_blocks,
         key_blocks,
@@ -438,3 +435,8 @@ def build_stream_sparse_layout(
     indices = torch.arange(key_blocks - keep, key_blocks, device=k_windows.device)
     indices = indices.view(1, 1, keep).expand(batch, heads, keep)
     return StreamSparseAttentionLayout(block_mask, indices, block_tokens)
+
+
+def _fill_empty_stream_rows(mask, candidates, empty):
+    first = candidates.to(torch.uint8).argmax(dim=-1, keepdim=True)
+    return mask.scatter(-1, first, mask.gather(-1, first) | empty)

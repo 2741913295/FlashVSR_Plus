@@ -194,6 +194,12 @@ class FlashVSRDiT(nn.Module):
                 f"stream cache offload layer index exceeds DiT depth {len(self.blocks)}"
             )
         transfer_stream = getattr(state, "attention_cache_transfer_stream", None)
+        staging = getattr(state, "kv_staging", None)
+        if staging is not None:
+            reads = iter(i for i in sorted(offload_layers) if old_caches and old_caches[i] is not None)
+            read_index = next(reads, None)
+            if read_index is not None and staging.pending_read is None:
+                staging.prefetch(read_index, old_caches[read_index])
         for block_index, block in enumerate(self.blocks):
             if block_index < len(layer_conditions):
                 condition = layer_conditions[block_index].to(device=x.device, dtype=x.dtype)
@@ -221,6 +227,13 @@ class FlashVSRDiT(nn.Module):
                 # the transfer stream. This wait orders the host source before
                 # the H2D copy performed by attention on the main stream.
                 torch.cuda.current_stream(x.device).wait_event(ready_event)
+            host_cache_before = cache
+            read_slot = None
+            if staging is not None and read_index == block_index:
+                cache, read_slot = staging.take(block_index)
+                read_index = next(reads, None)
+                if read_index is not None:
+                    staging.prefetch(read_index, old_caches[read_index])
             runtime = AttentionRuntime(
                 token_shape=token_shape,
                 temporal_offset=4 * state.chunk_index,
@@ -233,6 +246,8 @@ class FlashVSRDiT(nn.Module):
                 stream_compact_cache=getattr(state, "compact_cache", False),
                 stream_write_cache=getattr(state, "write_cache", True),
                 stream_release_workspaces=getattr(state, "release_attention_workspaces", False),
+                previous_kv_download=staging.download_done if staging is not None else None,
+                fast_math=getattr(state, "fast_math", False),
             )
             trace = state.memory_trace
             if trace is not None and x.is_cuda:
@@ -246,7 +261,7 @@ class FlashVSRDiT(nn.Module):
                         "device": str(k.device),
                     }
 
-                before_cache = cache_stats(cache)
+                before_cache = cache_stats(host_cache_before)
                 trace.append({
                     "chunk": int(state.chunk_index),
                     "layer": int(block_index),
@@ -282,7 +297,12 @@ class FlashVSRDiT(nn.Module):
             # chunk. Moving selected caches to host memory changes residency,
             # not mask construction or arithmetic. Keep BF16/layout intact;
             # this opt-in path preserves deterministic cache ordering.
-            if block_index in offload_layers and next_cache is not None:
+            if read_slot is not None:
+                staging.release_read(read_slot)
+            if staging is not None and block_index in offload_layers and next_cache is not None:
+                next_cache = staging.write(next_cache, host_cache_before)
+                next_ready_events.append(None)
+            elif block_index in offload_layers and next_cache is not None:
                 # Page-locked destinations make CUDA D2H copies asynchronous
                 # and avoid the very slow pageable staging path. Copies are
                 # enqueued on the transfer stream after block computation;
@@ -359,7 +379,9 @@ class FlashVSRDiT(nn.Module):
                     "next_cache_device": next_stats["device"],
                 })
             next_caches.append(next_cache)
-            del runtime, cache
+            del runtime, cache, host_cache_before
+        if staging is not None:
+            staging.drain()
         state.attention_cache = next_caches
         state.attention_cache_ready_events = next_ready_events
         return self.unpatchify(self.head(x, time_embedding), token_shape)

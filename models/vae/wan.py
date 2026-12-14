@@ -14,6 +14,11 @@ try:
 except ModuleNotFoundError:
     from ...model_io import load_checkpoint_file, normalize_key
 
+try:
+    from models.opt7_kernels import wan_rmsnorm as _triton_wan_rmsnorm
+except Exception:
+    _triton_wan_rmsnorm = None
+
 
 CACHE_T = 2
 WAN_LATENT_MEAN = (
@@ -58,17 +63,21 @@ class WanCausalConv3d(nn.Conv3d):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         pt, ph, pw = self.padding
-        self._causal_padding = (pw, pw, ph, ph, 2 * pt, 0)
-        self.padding = (0, 0, 0)
+        self._temporal_pad_left = 2 * pt
+        self.padding = (0, ph, pw)
 
     def forward(
         self, x: torch.Tensor, cache: torch.Tensor | None = None
     ) -> torch.Tensor:
-        padding = list(self._causal_padding)
-        if cache is not None and padding[4] > 0:
-            x = torch.cat([cache.to(device=x.device, dtype=x.dtype), x], dim=2)
-            padding[4] -= cache.shape[2]
-        return super().forward(F.pad(x, padding))
+        t_pad = self._temporal_pad_left
+        if cache is not None and t_pad > 0:
+            if cache.device != x.device or cache.dtype != x.dtype:
+                cache = cache.to(device=x.device, dtype=x.dtype)
+            x = torch.cat([cache, x], dim=2)
+            t_pad -= cache.shape[2]
+        if t_pad > 0:
+            x = F.pad(x, (0, 0, 0, 0, t_pad, 0))
+        return super().forward(x)
 
 
 class WanRMSNorm(nn.Module):
@@ -79,7 +88,15 @@ class WanRMSNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(dim, *broadcast))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.normalize(x, dim=1) * self.scale * self.gamma
+        if _triton_wan_rmsnorm is not None and not torch.is_grad_enabled():
+            fused = _triton_wan_rmsnorm(x, self.gamma, self.scale, apply_silu=False)
+            if fused is not None:
+                return fused
+        out = F.normalize(x, dim=1)
+        weight = self.gamma * self.scale
+        if not torch.is_grad_enabled():
+            return out.mul_(weight)
+        return out * weight
 
 
 class WanResidualBlock(nn.Module):
@@ -107,21 +124,52 @@ class WanResidualBlock(nn.Module):
         feature_index: list[int] | None = None,
     ) -> torch.Tensor:
         residual = self.shortcut(x)
-        for layer in self.residual:
+        no_grad = not torch.is_grad_enabled()
+        layers = self.residual
+        i = 0
+        n_layers = len(layers)
+        while i < n_layers:
+            layer = layers[i]
+            if (
+                no_grad
+                and _triton_wan_rmsnorm is not None
+                and isinstance(layer, WanRMSNorm)
+                and i + 1 < n_layers
+                and isinstance(layers[i + 1], nn.SiLU)
+            ):
+                fused = _triton_wan_rmsnorm(
+                    x, layer.gamma, layer.scale, apply_silu=True
+                )
+                if fused is not None:
+                    x = fused
+                    i += 2
+                    continue
             if isinstance(layer, WanCausalConv3d) and feature_cache is not None:
                 if feature_index is None:
                     raise ValueError("feature_index is required with feature_cache")
                 index = feature_index[0]
-                cache = x[:, :, -CACHE_T:].clone()
-                if cache.shape[2] < CACHE_T and feature_cache[index] is not None:
-                    cache = torch.cat(
-                        [feature_cache[index][:, :, -1:].to(cache), cache], dim=2
-                    )
-                x = layer(x, feature_cache[index])
-                feature_cache[index] = cache
+                cached = feature_cache[index]
+                if x.shape[2] >= CACHE_T:
+                    out = layer(x, cached)
+                    feature_cache[index] = None
+                    feature_cache[index] = x[:, :, -CACHE_T:].clone()
+                    x = out
+                else:
+                    cache = x[:, :, -CACHE_T:].clone()
+                    if cached is not None:
+                        cache = torch.cat(
+                            [cached[:, :, -1:].to(cache), cache], dim=2
+                        )
+                    x = layer(x, cached)
+                    feature_cache[index] = cache
                 feature_index[0] += 1
+            elif isinstance(layer, nn.SiLU) and no_grad:
+                x = F.silu(x, inplace=True)
             else:
                 x = layer(x)
+            i += 1
+        if no_grad:
+            return x.add_(residual)
         return x + residual
 
 
@@ -144,15 +192,17 @@ class WanAttentionBlock(nn.Module):
         qkv = self.to_qkv(value).reshape(
             batch * frames, 1, channels * 3, height * width
         )
-        q, k, v = qkv.permute(0, 1, 3, 2).contiguous().chunk(3, dim=-1)
+        q, k, v = qkv.transpose(-1, -2).chunk(3, dim=-1)
         value = F.scaled_dot_product_attention(q, k, v)
-        value = value.squeeze(1).permute(0, 2, 1).reshape(
+        value = value.squeeze(1).transpose(-1, -2).reshape(
             batch * frames, channels, height, width
         )
         value = self.proj(value)
         value = value.reshape(batch, frames, channels, height, width).permute(
             0, 2, 1, 3, 4
         )
+        if not torch.is_grad_enabled():
+            return value.add_(identity)
         return value + identity
 
 
@@ -262,9 +312,12 @@ class WanUpsample(nn.Module):
             batch * frames, x.shape[1], x.shape[3], x.shape[4]
         )
         dtype = value.dtype
-        value = F.interpolate(
-            value.float(), scale_factor=2.0, mode="nearest-exact"
-        ).to(dtype=dtype)
+        try:
+            value = F.interpolate(value, scale_factor=2.0, mode="nearest-exact")
+        except (RuntimeError, NotImplementedError):
+            value = F.interpolate(
+                value.float(), scale_factor=2.0, mode="nearest-exact"
+            ).to(dtype=dtype)
         value = self.resample[1](value)
         return value.reshape(
             batch, frames, value.shape[1], value.shape[2], value.shape[3]
@@ -416,13 +469,20 @@ class WanDecoder3d(nn.Module):
     ) -> torch.Tensor:
         index = feature_index[0]
         cached = feature_cache[index]
-        next_cache = x[:, :, -CACHE_T:].clone()
-        if next_cache.shape[2] < CACHE_T and isinstance(cached, torch.Tensor):
-            next_cache = torch.cat(
-                [cached[:, :, -1:].to(next_cache), next_cache], dim=2
-            )
-        x = layer(x, cached if isinstance(cached, torch.Tensor) else None)
-        feature_cache[index] = next_cache
+        cached_tensor = cached if isinstance(cached, torch.Tensor) else None
+        if x.shape[2] >= CACHE_T:
+            out = layer(x, cached_tensor)
+            feature_cache[index] = None
+            feature_cache[index] = x[:, :, -CACHE_T:].clone()
+            x = out
+        else:
+            next_cache = x[:, :, -CACHE_T:].clone()
+            if cached_tensor is not None:
+                next_cache = torch.cat(
+                    [cached_tensor[:, :, -1:].to(next_cache), next_cache], dim=2
+                )
+            x = layer(x, cached_tensor)
+            feature_cache[index] = next_cache
         feature_index[0] += 1
         return x
 
@@ -445,13 +505,35 @@ class WanDecoder3d(nn.Module):
                 x = layer(x, feature_cache, feature_index)
             else:
                 x = layer(x)
-        for layer in self.head:
+        no_grad = not torch.is_grad_enabled()
+        head_layers = self.head
+        i = 0
+        n_head = len(head_layers)
+        while i < n_head:
+            layer = head_layers[i]
+            if (
+                no_grad
+                and _triton_wan_rmsnorm is not None
+                and isinstance(layer, WanRMSNorm)
+                and i + 1 < n_head
+                and isinstance(head_layers[i + 1], nn.SiLU)
+            ):
+                fused = _triton_wan_rmsnorm(
+                    x, layer.gamma, layer.scale, apply_silu=True
+                )
+                if fused is not None:
+                    x = fused
+                    i += 2
+                    continue
             if isinstance(layer, WanCausalConv3d):
                 x = self._run_causal(
                     layer, x, feature_cache, feature_index
                 )
+            elif isinstance(layer, nn.SiLU) and no_grad:
+                x = F.silu(x, inplace=True)
             else:
                 x = layer(x)
+            i += 1
         return x
 
 
@@ -538,19 +620,43 @@ class WanVAE(WanVAEEncoder):
             temporal_upsample=(True, True, False),
             dropout=0.0,
         )
+        self.use_channels_last_3d: bool = False
         self.clear_cache()
 
-    def clear_cache(self) -> None:
+    def enable_channels_last(self) -> bool:
+        for module in (self.conv2, *self.decoder.modules()):
+            if isinstance(module, nn.Conv3d) and module.weight.ndim == 5:
+                module.weight.data = module.weight.data.to(
+                    memory_format=torch.channels_last_3d
+                )
+            elif isinstance(module, nn.Conv2d) and module.weight.ndim == 4:
+                module.weight.data = module.weight.data.to(
+                    memory_format=torch.channels_last
+                )
+        self.use_channels_last_3d = True
+        return True
+
+    def _reset_decoder_cache(self) -> None:
         self._decoder_cache: list[torch.Tensor | str | None] = [
             None
         ] * _count_causal_convs(self.decoder)
 
-    def _stream_decode_untiled(self, latents: torch.Tensor) -> torch.Tensor:
+    def clear_cache(self) -> None:
+        self._reset_decoder_cache()
+
+    def _stream_decode_untiled(
+        self,
+        latents: torch.Tensor,
+        *,
+        drop_latents: int = 0,
+    ) -> torch.Tensor:
         if latents.ndim != 5 or latents.shape[1] != self.z_dim:
             raise ValueError(
                 f"Wan VAE latents must be [B,{self.z_dim},F,H,W], "
                 f"got {latents.shape}"
             )
+        if self.use_channels_last_3d and latents.device.type == "cuda":
+            latents = latents.contiguous(memory_format=torch.channels_last_3d)
         mean = self.latent_mean.to(device=latents.device, dtype=latents.dtype)
         inv_std = self.latent_inv_std.to(
             device=latents.device, dtype=latents.dtype
@@ -561,13 +667,14 @@ class WanVAE(WanVAEEncoder):
         outputs = []
         for index in range(value.shape[2]):
             feature_index = [0]
-            outputs.append(
-                self.decoder(
-                    value[:, :, index : index + 1],
-                    self._decoder_cache,
-                    feature_index,
-                )
+            decoded_step = self.decoder(
+                value[:, :, index : index + 1],
+                self._decoder_cache,
+                feature_index,
             )
+            if index >= drop_latents:
+                outputs.append(decoded_step.detach())
+            del decoded_step
         return torch.cat(outputs, dim=2)
 
     @staticmethod
@@ -614,6 +721,8 @@ class WanVAE(WanVAEEncoder):
         latents: torch.Tensor,
         tile_size: tuple[int, int],
         tile_stride: tuple[int, int],
+        *,
+        drop_latents: int = 0,
     ) -> torch.Tensor:
         if latents.ndim != 5 or latents.shape[1] != self.z_dim:
             raise ValueError(
@@ -635,37 +744,51 @@ class WanVAE(WanVAEEncoder):
         computation_device = parameter.device
         computation_dtype = parameter.dtype
         source = latents.detach().to("cpu")
-        values = weight = None
+        values = weight = result = None
 
-        for top in height_starts:
+        for row, top in enumerate(height_starts):
             for left in width_starts:
                 bottom = top + tile_height
                 right = left + tile_width
-                current = source[:, :, :, top:bottom, left:right].to(
-                    device=computation_device, dtype=computation_dtype
+                if self.use_channels_last_3d and computation_device.type == "cuda":
+                    current = source[:, :, :, top:bottom, left:right].to(
+                        device=computation_device,
+                        dtype=computation_dtype,
+                        memory_format=torch.channels_last_3d,
+                    )
+                else:
+                    current = source[:, :, :, top:bottom, left:right].to(
+                        device=computation_device, dtype=computation_dtype
+                    )
+                self._reset_decoder_cache()
+                decoded_gpu = self._stream_decode_untiled(
+                    current,
+                    drop_latents=drop_latents,
                 )
-                self.clear_cache()
-                decoded_gpu = self._stream_decode_untiled(current).detach()
-                self.clear_cache()
-                decoded = decoded_gpu.float().cpu()
-                del decoded_gpu
+                self._reset_decoder_cache()
                 del current
                 if values is None:
-                    scale_height = decoded.shape[-2] // tile_height
-                    scale_width = decoded.shape[-1] // tile_width
+                    scale_height = decoded_gpu.shape[-2] // tile_height
+                    scale_width = decoded_gpu.shape[-1] // tile_width
                     if scale_height <= 0 or scale_width <= 0:
                         raise RuntimeError("VAE tiled decode produced an invalid spatial scale")
-                    output_frames = decoded.shape[2]
+                    output_frames = decoded_gpu.shape[2]
+                    # Retain only the tile row and its overlap in FP32. Future
+                    # tiles cannot contribute above their next starting row.
                     values = torch.zeros(
                         batch,
-                        decoded.shape[1],
+                        decoded_gpu.shape[1],
                         output_frames,
-                        latent_height * scale_height,
+                        tile_height * scale_height,
                         latent_width * scale_width,
                         dtype=torch.float32,
                     )
                     weight = torch.zeros(
                         1, 1, 1, values.shape[-2], values.shape[-1], dtype=torch.float32
+                    )
+                    result = torch.empty(
+                        (*values.shape[:-2], latent_height * scale_height, values.shape[-1]),
+                        dtype=latents.dtype,
                     )
                     blend_height = max(
                         0, (tile_height - stride_height) * scale_height
@@ -673,11 +796,10 @@ class WanVAE(WanVAEEncoder):
                     blend_width = max(
                         0, (tile_width - stride_width) * scale_width
                     )
-                target_top = top * scale_height
                 target_left = left * scale_width
                 mask = self._tile_blend_mask(
-                    decoded.shape[-2],
-                    decoded.shape[-1],
+                    decoded_gpu.shape[-2],
+                    decoded_gpu.shape[-1],
                     top_bound=top == 0,
                     bottom_bound=bottom >= latent_height,
                     left_bound=left == 0,
@@ -685,18 +807,38 @@ class WanVAE(WanVAEEncoder):
                     border_height=blend_height,
                     border_width=blend_width,
                 )
-                target_bottom = target_top + decoded.shape[-2]
-                target_right = target_left + decoded.shape[-1]
-                values[..., target_top:target_bottom, target_left:target_right] += (
-                    decoded * mask
+                decoded_gpu.mul_(
+                    mask.to(device=decoded_gpu.device, dtype=decoded_gpu.dtype)
                 )
-                weight[..., target_top:target_bottom, target_left:target_right] += mask
-                del decoded, mask
+                decoded_cpu = decoded_gpu.to(
+                    device="cpu", memory_format=torch.contiguous_format
+                )
+                del decoded_gpu
+                target_right = target_left + decoded_cpu.shape[-1]
+                values[..., target_left:target_right].add_(decoded_cpu)
+                weight[..., target_left:target_right].add_(mask)
+                del decoded_cpu, mask
+
+            next_row = height_starts[row + 1] if row + 1 < len(height_starts) else bottom
+            consumed = (next_row - top) * scale_height
+            finalized = values[..., :consumed, :]
+            finalized.div_(weight[..., :consumed, :].clamp_min(1e-8))
+            result[..., top * scale_height:next_row * scale_height, :].copy_(finalized)
+            remaining = values.shape[-2] - consumed
+            if remaining:
+                # Forward bounded slices so each copy has disjoint storage.
+                for start in range(0, remaining, consumed):
+                    stop = min(remaining, start + consumed)
+                    values[..., start:stop, :].copy_(values[..., start+consumed:stop+consumed, :])
+                    weight[..., start:stop, :].copy_(weight[..., start+consumed:stop+consumed, :])
+            if next_row < latent_height:
+                values[..., remaining:, :].zero_()
+                weight[..., remaining:, :].zero_()
 
         self.clear_cache()
-        if values is None or weight is None:
+        if result is None:
             raise RuntimeError("VAE tiled decode produced no tiles")
-        return (values / weight.clamp_min(1e-8)).to(dtype=latents.dtype)
+        return result
 
     def stream_decode(
         self,
@@ -705,12 +847,18 @@ class WanVAE(WanVAEEncoder):
         tiled: bool = False,
         tile_size: tuple[int, int] = (30, 52),
         tile_stride: tuple[int, int] = (15, 26),
+        drop_latents: int = 0,
         **kwargs,
     ) -> torch.Tensor:
         del kwargs
         if tiled:
-            return self._tiled_stream_decode(latents, tile_size, tile_stride)
-        return self._stream_decode_untiled(latents)
+            return self._tiled_stream_decode(
+                latents,
+                tile_size,
+                tile_stride,
+                drop_latents=drop_latents,
+            )
+        return self._stream_decode_untiled(latents, drop_latents=drop_latents)
 
     def decode_video(self, latents: torch.Tensor, **kwargs) -> torch.Tensor:
         self.clear_cache()

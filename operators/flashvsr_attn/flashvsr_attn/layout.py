@@ -99,6 +99,10 @@ def block_mask_to_packed(
     batch, heads, query_blocks, key_blocks = block_mask.shape
     if key_blocks <= 0:
         raise ValueError("block_mask must contain at least one key block")
+    if block_mask.is_cuda and 0 < query_blocks and key_blocks <= 8192:
+        from .packing import packed
+
+        return packed(block_mask, ensure_nonempty)
     if ensure_nonempty:
         block_mask = _with_nonempty_rows(block_mask)
 

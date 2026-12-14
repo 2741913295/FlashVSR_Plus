@@ -96,6 +96,10 @@ class LQProjection(nn.Module):
         self._stream_clip_index = 0
 
     def stream_forward(self, video_clip: torch.Tensor) -> list[torch.Tensor] | None:
+        tokens = self.stream_tokens(video_clip)
+        return None if tokens is None else [layer(tokens) for layer in self.linear_layers]
+
+    def stream_tokens(self, video_clip: torch.Tensor) -> torch.Tensor | None:
         """Process one FlashVSR 1.1 LQ chunk while preserving causal conv state.
 
         The first call is the conv2 warm-up and intentionally returns ``None``.
@@ -127,8 +131,7 @@ class LQProjection(nn.Module):
         x = self.act(self.norm2(self.conv2(x, self._stream_cache2)))
         self._stream_cache2 = next_cache2
         self._stream_clip_index += 1
-        tokens = x.permute(0, 2, 3, 4, 1).flatten(1, 3)
-        return [layer(tokens) for layer in self.linear_layers]
+        return x.permute(0, 2, 3, 4, 1).flatten(1, 3)
 
     def forward(self, video: torch.Tensor) -> list[torch.Tensor]:
         if video.ndim != 5:

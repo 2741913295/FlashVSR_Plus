@@ -159,6 +159,12 @@ def parse_args():
         type=int,
         default=16,
     )
+    parser.add_argument(
+        "--png-dir",
+        "--png_dir",
+        default=None,
+        help="optional directory to save lossless 8-bit PNG frames alongside MP4",
+    )
     parser.add_argument("--denoiser_factory", default=None, help="Denoiser factory in module:function format")
     parser.add_argument("--vae_factory", default=None, help="VAE factory in module:function format")
     parser.add_argument("--tiny_factory", default=None, help="Tiny decoder factory in module:function format")
@@ -237,7 +243,8 @@ def main() -> None:
             width=args.width,
             max_frames=args.max_frames,
             fps=args.fps,
-        )
+        ),
+        png_dir=args.png_dir,
     )
     print_stage(
         f"Inference complete · {result.frames} frames · Saved to {result.output_path}",

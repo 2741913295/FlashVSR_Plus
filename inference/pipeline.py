@@ -48,6 +48,8 @@ class FlashVSRInferencePipeline:
         *,
         progress: Callable[[str], None] | None = None,
         video_preset: str = "veryfast",
+        png_dir: str | Path | None = None,
+        frame_postprocessor=None,
         **kwargs,
     ) -> InferenceResult:
         request = request or InferenceRequest(**kwargs)
@@ -104,7 +106,12 @@ class FlashVSRInferencePipeline:
         writer = None
         if incremental:
             writer = IncrementalVideoWriter(
-                encoded_path, fps, preset=video_preset
+                encoded_path,
+                fps,
+                preset=video_preset,
+                png_dir=png_dir,
+                crop_box=request.crop_box,
+                frame_postprocessor=frame_postprocessor,
             )
         try:
             output = self.runner.run(
@@ -149,6 +156,9 @@ class FlashVSRInferencePipeline:
                 progress("Color correction complete")
         elif self.color_corrector is not None and progress is not None:
             progress("Color correction complete (per decode segment)")
+        if video is not None and request.crop_box is not None:
+            top, left, crop_h, crop_w = request.crop_box
+            video = video[:, :, :, top : top + crop_h, left : left + crop_w].contiguous()
         output_path = None
         artifact = locals().get("artifact", None)
         if request.output_path is not None and video is not None:
@@ -157,6 +167,8 @@ class FlashVSRInferencePipeline:
                 encoded_path,
                 fps,
                 preset=video_preset,
+                png_dir=png_dir,
+                frame_postprocessor=frame_postprocessor,
             )
             if progress is not None:
                 progress("Video saved")

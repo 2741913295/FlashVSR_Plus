@@ -11,6 +11,7 @@ from collections import deque
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from tqdm.auto import tqdm
 from collections import namedtuple
 from einops import rearrange
@@ -50,6 +51,11 @@ class MemBlock(nn.Module):
         self.skip = nn.Conv2d(n_in, n_out, 1, bias=False) if n_in != n_out else nn.Identity()
         self.act = nn.ReLU(inplace=False)
     def forward(self, x, past):
+        if not torch.is_grad_enabled():
+            cat = torch.cat([x, past], 1)
+            out = self.conv(cat)
+            del cat
+            return self.act(out.add_(self.skip(x)))
         return self.act(self.conv(torch.cat([x, past], 1)) + self.skip(x))
 
 class TPool(nn.Module):
@@ -167,15 +173,18 @@ def apply_model_with_memblocks(
     else:
         out = []
         x4 = x.reshape(N, T * C, H, W)
+        del x
         if channels_last:
             x4 = x4.contiguous(memory_format=torch.channels_last)
         initial_frames = x4.chunk(T, dim=1)
+        del x4
         if channels_last:
             initial_frames = tuple(
                 frame.contiguous(memory_format=torch.channels_last)
                 for frame in initial_frames
             )
         work_queue = deque(TWorkItem(frame, 0) for frame in initial_frames)
+        del initial_frames
         progress_bar = tqdm(range(T), disable=not show_progress_bar)
         while work_queue:
             xt, i = work_queue.popleft()
@@ -191,31 +200,55 @@ def apply_model_with_memblocks(
                     else:
                         past = mem[i]
                     xt_new = _apply_block(b, (xt, past))
+                    del past
                     # Keep the previous input feature as the next-frame memory.
                     mem[i] = xt
+                    del xt
                     work_queue.appendleft(TWorkItem(xt_new, i + 1))
+                    del xt_new
                 elif isinstance(b, TPool):
                     if mem[i] is None:
                         mem[i] = []
                     mem[i].append(xt)
+                    del xt
                     if len(mem[i]) > b.stride:
                         raise ValueError("TPool internal state invalid.")
                     elif len(mem[i]) == b.stride:
-                        N_, C_, H_, W_ = xt.shape
-                        xt = _apply_block(
+                        N_, C_, H_, W_ = mem[i][-1].shape
+                        xt_out = _apply_block(
                             b,
                             (torch.cat(mem[i], 1).view(N_*b.stride, C_, H_, W_),),
                         )
                         mem[i] = []
-                        work_queue.appendleft(TWorkItem(xt, i + 1))
+                        work_queue.appendleft(TWorkItem(xt_out, i + 1))
+                        del xt_out
                 elif isinstance(b, TGrow):
-                    xt = _apply_block(b, (xt,))
-                    NT, C_, H_, W_ = xt.shape
-                    for xt_next in reversed(xt.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1)):
-                        work_queue.appendleft(TWorkItem(xt_next, i + 1))
+                    if (
+                        not torch.is_grad_enabled()
+                        and b.stride == 2
+                        and xt.shape[-2] * xt.shape[-1] >= 1_000_000
+                    ):
+                        w = b.conv.weight
+                        c_out = w.shape[0] // 2
+                        bias = b.conv.bias
+                        p1 = F.conv2d(xt, w[c_out:], None if bias is None else bias[c_out:])
+                        p0 = F.conv2d(xt, w[:c_out], None if bias is None else bias[:c_out])
+                        del xt
+                        work_queue.appendleft(TWorkItem(p1, i + 1))
+                        work_queue.appendleft(TWorkItem(p0, i + 1))
+                        del p0, p1
+                    else:
+                        xt_out = _apply_block(b, (xt,))
+                        del xt
+                        NT, C_, H_, W_ = xt_out.shape
+                        for xt_next in reversed(xt_out.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1)):
+                            work_queue.appendleft(TWorkItem(xt_next, i + 1))
+                        del xt_out
                 else:
-                    xt = _apply_block(b, (xt,))
-                    work_queue.appendleft(TWorkItem(xt, i + 1))
+                    xt_out = _apply_block(b, (xt,))
+                    del xt
+                    work_queue.appendleft(TWorkItem(xt_out, i + 1))
+                    del xt_out
         progress_bar.close()
         x = torch.stack(out, 1)
     return x, mem
@@ -318,6 +351,7 @@ class TAEHV(nn.Module):
 
         if cond is not None:
             x = torch.cat([self.pixel_shuffle(cond), x], dim=2)
+            del cond
 
         x, self.mem = apply_model_with_memblocks(
             self.decoder,

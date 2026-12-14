@@ -9,6 +9,7 @@ from inference.preprocessing import TemporalVideoStream, repeat_last_frame, trun
 from inference.streaming import StreamState
 from inference.streaming.memory_policy import choose_stream_cache_offload
 from inference.postprocessing import WaveletColorCorrector
+from models.embeddings import clear_rotary_tables_cache
 
 from .base import BaseRunner, RunnerOutput
 
@@ -26,6 +27,8 @@ def _move_tree(value, device):
 
 
 def _offload_dit(bundle, state, device):
+    if state.kv_staging is not None:
+        state.kv_staging.drain()
     if state.attention_cache_transfer_stream is not None:
         state.attention_cache_transfer_stream.synchronize()
     state.attention_cache_ready_events.clear()
@@ -33,15 +36,69 @@ def _offload_dit(bundle, state, device):
     projection = bundle.denoiser.LQ_proj_in
     for name in ("_stream_cache1", "_stream_cache2"):
         setattr(projection, name, _move_tree(getattr(projection, name, None), "cpu"))
-    bundle.denoiser.to("cpu")
+    if state.kv_staging is not None:
+        state.kv_staging.offload_weights(bundle.denoiser)
+    else:
+        bundle.denoiser.to("cpu")
+    clear_rotary_tables_cache()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
 
 def _restore_dit(bundle, state, device):
-    bundle.denoiser.to(device)
+    if state.kv_staging is not None:
+        state.kv_staging.restore_weights(bundle.denoiser)
+    else:
+        bundle.denoiser.to(device)
+    if state.kv_staging is not None:
+        for index, pair in enumerate(state.attention_cache):
+            if index not in state.attention_cache_offload_layers and pair is not None:
+                state.attention_cache[index] = _move_tree(pair, device)
     # Attention copies each CPU cache on demand. Restoring all layers eagerly
     # would defeat the base auto-offload policy and cause a transient VRAM peak.
+
+
+def _call_decode_segment(decoder, segment, decoder_lq, *, first: bool, kv_staging=None):
+    try:
+        return decoder.decode_stream_segment(
+            segment, decoder_lq, first=first, kv_staging=kv_staging
+        )
+    except TypeError:
+        return decoder.decode_stream_segment(segment, decoder_lq, first=first)
+
+
+def _decode_segment_with_fallback(bundle, state, device, segment, decoder_lq, *, first: bool):
+    """Decode a stream segment in-place on GPU for <=260 blocks when free VRAM permits, else offload DiT."""
+    height, width = decoder_lq.shape[-2:]
+    spatial_blocks = (height // 128) * (width // 128)
+    if spatial_blocks <= 260 and device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        try:
+            free_mib = torch.cuda.mem_get_info(device)[0] / 1024**2
+        except RuntimeError:
+            free_mib = None
+        area_ratio = (height * width) / (1536 * 2560)
+        required_mib = 3072.0 * max(area_ratio, 1.0) + 3072.0
+        if free_mib is not None and free_mib >= required_mib:
+            try:
+                decoded = _call_decode_segment(
+                    bundle.decoder, segment, decoder_lq,
+                    first=first, kv_staging=state.kv_staging,
+                )
+                torch.cuda.empty_cache()
+                return decoded
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+    _offload_dit(bundle, state, device)
+    try:
+        return _call_decode_segment(
+            bundle.decoder, segment, decoder_lq,
+            first=first, kv_staging=state.kv_staging,
+        )
+    finally:
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        _restore_dit(bundle, state, device)
 
 
 def _merge_segment_groups(value, factor, *, first, mode, sigma):
@@ -62,6 +119,69 @@ def _merge_segment_groups(value, factor, *, first, mode, sigma):
         weights = weights / weights.sum()
         merged = (tail.float() * weights.view(1, 1, 1, factor, 1, 1)).sum(dim=3).to(value.dtype)
     return merged if head is None else torch.cat((head, merged), dim=2)
+
+
+def _finalize_decode_segment(
+    segment_video,
+    decoder_lq,
+    *,
+    raw_frames: int,
+    factor: int,
+    first_seg: bool,
+    decode_limit: int | None,
+    temporal_merge: str,
+    temporal_sigma: float,
+    segment_color,
+    frame_limit: int | None,
+    input_stream,
+    stop: int,
+    return_uint8: bool = False,
+):
+    """Merge temporal groups, release input stream, and apply color correction."""
+    reference = None
+    has_lazy = hasattr(decoder_lq, "select_first_per_group")
+    if decode_limit is not None and factor > 1 and segment_color is not None and temporal_merge == "gaussian":
+        if has_lazy:
+            reference = decoder_lq.select_first_per_group(raw_frames, factor, first_seg)
+        else:
+            reference = _merge_segment_groups(
+                decoder_lq[:, :, :raw_frames], factor, first=first_seg,
+                mode="first", sigma=temporal_sigma,
+            ).contiguous()
+        del decoder_lq
+        if input_stream is not None:
+            input_stream.release_before(stop)
+        return segment_color.merge_and_correct(
+            segment_video, reference,
+            factor=factor, first=first_seg,
+            mode=temporal_merge, sigma=temporal_sigma,
+            frame_limit=frame_limit,
+            return_uint8=return_uint8,
+        )
+    if decode_limit is not None and factor > 1:
+        segment_video = _merge_segment_groups(
+            segment_video, factor, first=first_seg,
+            mode=temporal_merge, sigma=temporal_sigma,
+        )
+        if segment_color is not None:
+            if has_lazy:
+                reference = decoder_lq.select_first_per_group(raw_frames, factor, first_seg)
+            else:
+                reference = _merge_segment_groups(
+                    decoder_lq[:, :, :raw_frames], factor, first=first_seg,
+                    mode="first", sigma=temporal_sigma,
+                ).contiguous()
+    elif segment_color is not None:
+        raw_tensor = decoder_lq.materialize() if has_lazy else decoder_lq
+        reference = raw_tensor[:, :, :raw_frames].clone()
+    del decoder_lq
+    if input_stream is not None:
+        input_stream.release_before(stop)
+    if frame_limit is not None:
+        segment_video = segment_video[:, :, :frame_limit]
+    if segment_color is not None and segment_video.shape[2]:
+        segment_video = segment_color(segment_video, reference[:, :, :segment_video.shape[2]])
+    return segment_video
 
 
 class StreamRunner(BaseRunner):
@@ -101,19 +221,25 @@ class StreamRunner(BaseRunner):
 
     def _project_lq_chunk(
         self,
-        lq_video: torch.Tensor,
+        lq_video,
         process_index: int,
         *,
         device: torch.device,
         dtype: torch.dtype,
         frame_offset: int = 0,
+        on_last_upload: Callable[[], None] | None = None,
     ) -> list[torch.Tensor]:
         projection = getattr(self.bundle.denoiser, "LQ_proj_in", None)
         if projection is None or not hasattr(projection, "stream_forward"):
             raise TypeError("FlashVSR stream inference requires LQProjection.stream_forward")
         conditions = None
+        has_lazy = hasattr(lq_video, "to_device")
         if process_index == 0:
-            first = lq_video[:, :, :1].to(device=device, dtype=dtype)
+            first = (
+                lq_video.to_device(0, 1, device, dtype)
+                if has_lazy
+                else lq_video[:, :, :1].to(device=device, dtype=dtype)
+            )
             conditions = self._append_conditions(
                 conditions, projection.stream_forward(first)
             )
@@ -123,7 +249,13 @@ class StreamRunner(BaseRunner):
             latent_index = process_index * chunk_latents + inner
             start = 1 + latent_index * TEMPORAL_DOWNSAMPLE - frame_offset
             end = start + TEMPORAL_DOWNSAMPLE
-            clip = lq_video[:, :, start:end].to(device=device, dtype=dtype)
+            clip = (
+                lq_video.to_device(start, end, device, dtype)
+                if has_lazy
+                else lq_video[:, :, start:end].to(device=device, dtype=dtype)
+            )
+            if inner + 1 == chunk_latents and on_last_upload is not None:
+                on_last_upload()
             conditions = self._append_conditions(
                 conditions, projection.stream_forward(clip)
             )
@@ -182,10 +314,13 @@ class StreamRunner(BaseRunner):
             attention_block_m=self.config.stream_block_m,
             attention_cache_offload_layers=offload_layers,
             attention_cache_pin_memory=self.config.stream_cache_pin_memory,
+            compact_cache=True,
+            reuse_host_cache=self.config.stream_cache_pin_memory,
             # Q/K/V are released after window partitioning; this lowers the
             # live workspace during later sparse-mask and attention stages.
             # It does not alter any attention arithmetic or cache contents.
             release_attention_workspaces=True,
+            fast_math=self.config.fast_math,
             attention_cache_transfer_stream=(
                 torch.cuda.Stream(device=device)
                 if device.type == "cuda"
@@ -233,21 +368,33 @@ class StreamRunner(BaseRunner):
         projection.clear_cache()
         self.bundle.decoder.reset()
         chunks = (
-            input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE)
+            input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE, lazy=True)
             if input_stream is not None else (
                 (index, projection_video, 0, index + 1 == process_count)
                 for index in range(process_count)
             )
         )
+        if self.config.bounded_kv_staging:
+            from inference.streaming.kv_staging import KVStaging
+            state.kv_staging = KVStaging(device)
+        if hasattr(self.bundle.decoder, "reuse_segment_output"):
+            self.bundle.decoder.reuse_segment_output = segment_writer is not None
         produced_frames = 0
         try:
             for process_index, projection_chunk, frame_offset, last_chunk in chunks:
+                def _schedule_first_prefetch() -> None:
+                    if state.kv_staging is not None and state.attention_cache and offload_layers:
+                        first_layer = min(offload_layers)
+                        if state.attention_cache[first_layer] is not None:
+                            state.kv_staging.prefetch(first_layer, state.attention_cache[first_layer])
+
                 conditions = self._project_lq_chunk(
                     projection_chunk,
                     process_index,
                     device=device,
                     dtype=dtype,
                     frame_offset=frame_offset,
+                    on_last_upload=_schedule_first_prefetch,
                 )
                 current = self._stream_noise_chunk(
                     lq_video,
@@ -274,55 +421,51 @@ class StreamRunner(BaseRunner):
                 del conditions, current, prediction, denoised_chunk
                 if decode_limit is not None and pending_count >= decode_limit and not last_chunk:
                     segment = torch.cat(pending_latents, dim=2)
+                    segment_latents = segment.shape[2]
+                    pending_latents.clear()
+                    pending_count = 0
                     start = max(0, 4 * decoded_latent_offset - 3)
-                    stop = 4 * (decoded_latent_offset + segment.shape[2]) - 3
+                    stop = 4 * (decoded_latent_offset + segment_latents) - 3
                     decoder_lq = (
-                        input_stream.window(start, stop) if input_stream is not None
+                        input_stream.lazy_window(start, stop) if input_stream is not None
                         else decoder_video[:, :, start:stop]
                     )
-                    _offload_dit(self.bundle, state, device)
-                    try:
-                        decoded = self.bundle.decoder.decode_stream_segment(
-                            segment, decoder_lq,
-                            first=(decoded_latent_offset == 0),
-                        )
-                    finally:
-                        _restore_dit(self.bundle, state, device)
+                    decoded = _decode_segment_with_fallback(
+                        self.bundle,
+                        state,
+                        device,
+                        segment,
+                        decoder_lq,
+                        first=(decoded_latent_offset == 0),
+                    )
                     segment_video = decoded.video
-                    reference = decoder_lq[:, :, :segment_video.shape[2]]
+                    raw_frames = segment_video.shape[2]
+                    del decoded, segment
                     factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
-                    if decode_limit is not None and factor > 1:
-                        # LQ groups contain repeated source frames. Select one
-                        # directly to preserve the exact color reference.
-                        if decoded_latent_offset == 0:
-                            segment_video = _merge_segment_groups(
-                                segment_video, factor, first=True,
-                                mode=self.config.temporal_merge,
-                                sigma=self.config.temporal_gaussian_sigma)
-                            reference = _merge_segment_groups(
-                                reference, factor, first=True,
-                                mode="first",
-                                sigma=self.config.temporal_gaussian_sigma)
-                        else:
-                            segment_video = _merge_segment_groups(
-                                segment_video, factor, first=False,
-                                mode=self.config.temporal_merge,
-                                sigma=self.config.temporal_gaussian_sigma)
-                            reference = _merge_segment_groups(
-                                reference, factor, first=False,
-                                mode="first",
-                                sigma=self.config.temporal_gaussian_sigma)
-                    if output_frame_limit is not None:
-                        segment_video = segment_video[:, :, :max(output_frame_limit - produced_frames, 0)]
-                    if segment_color is not None and segment_video.shape[2]:
-                        segment_video = segment_color(
-                            segment_video, reference[:, :, :segment_video.shape[2]]
-                        )
+                    frame_limit = None if output_frame_limit is None else max(output_frame_limit - produced_frames, 0)
+                    segment_video = _finalize_decode_segment(
+                        segment_video, decoder_lq,
+                        raw_frames=raw_frames, factor=factor,
+                        first_seg=(decoded_latent_offset == 0),
+                        decode_limit=decode_limit,
+                        temporal_merge=self.config.temporal_merge,
+                        temporal_sigma=self.config.temporal_gaussian_sigma,
+                        segment_color=segment_color, frame_limit=frame_limit,
+                        input_stream=input_stream, stop=stop,
+                        return_uint8=(segment_writer is not None),
+                    )
+                    del decoder_lq
                     if segment_writer is not None:
-                        segment_writer.append(segment_video)
+                        if segment_video.dtype == torch.uint8:
+                            segment_writer.append_uint8(segment_video)
+                            seg_frames = segment_video.shape[1]
+                        else:
+                            segment_writer.append(segment_video)
+                            seg_frames = segment_video.shape[2]
                     else:
                         outputs.append(segment_video)
-                    produced_frames += segment_video.shape[2]
+                        seg_frames = segment_video.shape[2]
+                    produced_frames += seg_frames
                     if progress is not None and decode_limit is not None:
                         segment_number = decoded_latent_offset // decode_limit + 1
                         segment_label = str(segment_number)
@@ -330,16 +473,19 @@ class StreamRunner(BaseRunner):
                             segment_label += f"/{total_decode_segments}"
                         progress(
                             f"Decode segment {segment_label} "
-                            f"· {segment.shape[2]} latent · "
-                            f"{segment_video.shape[2]} output frames"
+                            f"· {segment_latents} latent · "
+                            f"{seg_frames} output frames"
                         )
-                    decoded_latent_offset += segment.shape[2]
-                    pending_latents.clear()
-                    pending_count = 0
-                    if input_stream is not None:
-                        input_stream.release_before(stop)
-                    del segment, decoded, decoder_lq, reference, segment_video
+                    decoded_latent_offset += segment_latents
+                    del segment_video
                 state.chunk_index = process_index + 1
+                if progress is not None:
+                    chunk_total = (
+                        str(process_index + 1)
+                        if input_stream is not None and last_chunk
+                        else ("?" if input_stream is not None else str(process_count))
+                    )
+                    progress(f"DiT chunk {process_index + 1}/{chunk_total}")
             if input_stream is not None:
                 frames = input_stream.expanded_frames
                 source_frames = frames
@@ -364,10 +510,13 @@ class StreamRunner(BaseRunner):
                 progress("DiT stream inference complete")
             if pending_count:
                 segment = torch.cat(pending_latents, dim=2)
+                segment_latents = segment.shape[2]
+                pending_latents.clear()
+                pending_count = 0
                 start = max(0, 4 * decoded_latent_offset - 3)
-                stop = 4 * (decoded_latent_offset + segment.shape[2]) - 3
+                stop = 4 * (decoded_latent_offset + segment_latents) - 3
                 decoder_lq = (
-                    input_stream.window(start, stop) if input_stream is not None
+                    input_stream.lazy_window(start, stop) if input_stream is not None
                     else decoder_video[:, :, start:stop]
                 )
                 if decode_limit is None:
@@ -375,47 +524,50 @@ class StreamRunner(BaseRunner):
                         segment, lq_video=decoder_video, stream=True,
                     )
                 else:
-                    _offload_dit(self.bundle, state, device)
-                    try:
-                        decoded = self.bundle.decoder.decode_stream_segment(
-                            segment, decoder_lq,
-                            first=(decoded_latent_offset == 0),
-                        )
-                    finally:
-                        _restore_dit(self.bundle, state, device)
-                segment_video = decoded.video
-                reference = decoder_lq[:, :, :segment_video.shape[2]]
-                factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
-                if decode_limit is not None and factor > 1:
-                    if decoded_latent_offset == 0:
-                        segment_video = _merge_segment_groups(segment_video, factor, first=True, mode=self.config.temporal_merge, sigma=self.config.temporal_gaussian_sigma)
-                        reference = _merge_segment_groups(reference, factor, first=True, mode="first", sigma=self.config.temporal_gaussian_sigma)
-                    else:
-                        segment_video = _merge_segment_groups(segment_video, factor, first=False, mode=self.config.temporal_merge, sigma=self.config.temporal_gaussian_sigma)
-                        reference = _merge_segment_groups(reference, factor, first=False, mode="first", sigma=self.config.temporal_gaussian_sigma)
-                if output_frame_limit is not None:
-                    segment_video = segment_video[:, :, :max(output_frame_limit - produced_frames, 0)]
-                if segment_color is not None and segment_video.shape[2]:
-                    segment_video = segment_color(
-                        segment_video, reference[:, :, :segment_video.shape[2]]
+                    decoded = _decode_segment_with_fallback(
+                        self.bundle,
+                        state,
+                        device,
+                        segment,
+                        decoder_lq,
+                        first=(decoded_latent_offset == 0),
                     )
+                segment_video = decoded.video
+                raw_frames = segment_video.shape[2]
+                del decoded, segment
+                factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
+                frame_limit = None if output_frame_limit is None else max(output_frame_limit - produced_frames, 0)
+                segment_video = _finalize_decode_segment(
+                    segment_video, decoder_lq,
+                    raw_frames=raw_frames, factor=factor,
+                    first_seg=(decoded_latent_offset == 0),
+                    decode_limit=decode_limit,
+                    temporal_merge=self.config.temporal_merge,
+                    temporal_sigma=self.config.temporal_gaussian_sigma,
+                    segment_color=segment_color, frame_limit=frame_limit,
+                    input_stream=input_stream, stop=stop,
+                    return_uint8=(segment_writer is not None),
+                )
+                del decoder_lq
                 if segment_writer is not None:
-                    segment_writer.append(segment_video)
+                    if segment_video.dtype == torch.uint8:
+                        segment_writer.append_uint8(segment_video)
+                        seg_frames = segment_video.shape[1]
+                    else:
+                        segment_writer.append(segment_video)
+                        seg_frames = segment_video.shape[2]
                 else:
                     outputs.append(segment_video)
-                produced_frames += segment_video.shape[2]
+                    seg_frames = segment_video.shape[2]
+                produced_frames += seg_frames
                 if progress is not None and decode_limit is not None:
                     segment_number = decoded_latent_offset // decode_limit + 1
                     progress(
                         f"Decode segment {segment_number}/{total_decode_segments} "
-                        f"· {segment.shape[2]} latent · "
-                        f"{segment_video.shape[2]} output frames"
+                        f"· {segment_latents} latent · "
+                        f"{seg_frames} output frames"
                     )
-                pending_latents.clear()
-                pending_count = 0
-                if input_stream is not None:
-                    input_stream.release_before(stop)
-                del segment, decoded, decoder_lq, reference, segment_video
+                del segment_video
             video = (None if segment_writer is not None else torch.cat(outputs, dim=2))
             outputs.clear()
             if progress is not None:
@@ -425,11 +577,16 @@ class StreamRunner(BaseRunner):
         finally:
             # Also release model-owned caches when a chunk or tile raises OOM;
             # empty_cache alone cannot free tensors still referenced here.
+            if state.kv_staging is not None:
+                state.kv_staging.close()
+            if hasattr(self.bundle.decoder, "_cpu_segment_output"):
+                self.bundle.decoder._cpu_segment_output = None
             if state.attention_cache_transfer_stream is not None:
                 state.attention_cache_transfer_stream.synchronize()
             state.attention_cache.clear()
             state.attention_cache_ready_events.clear()
             projection.clear_cache()
+            clear_rotary_tables_cache()
             self.bundle.decoder.reset()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -437,6 +594,11 @@ class StreamRunner(BaseRunner):
             video,
             {
                 "runner": "stream",
+                "kv_staging_pinned_peak_bytes_by_direction": (
+                    [state.kv_staging.read_slot.peak, state.kv_staging.write_slot.peak]
+                    if state.kv_staging is not None else []
+                ),
+                "kv_pageable_pair_reuses": state.kv_staging.reuses if state.kv_staging is not None else 0,
                 "decode_every": self.config.decoder.decode_every,
                 "input_streaming": input_stream is not None,
                 "input_buffer_peak_frames": input_stream.max_buffer_frames if input_stream is not None else projection_frames,

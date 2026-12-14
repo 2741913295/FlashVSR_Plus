@@ -47,6 +47,7 @@ class DecoderConfig:
     # Use NHWC storage for BF16 CUDA convolutions. This is mathematically
     # equivalent and can be disabled for strict contiguous-layout regression.
     tiny_decoder_channels_last: bool = True
+    preallocate_cpu_output: bool = False
     decode_every: int | str = "auto"
 
     def validate(self) -> None:
@@ -68,8 +69,6 @@ class DecoderConfig:
             raise ValueError("decoder.decode_every must be positive")
         if self.decode_every != "auto" and self.decode_every % 4:
             raise ValueError("decoder.decode_every must be a multiple of the fixed 4-latent stream chunk")
-        if self.kind == "vae" and self.decode_every != "auto":
-            raise ValueError("numeric decode_every requires the tiny decoder")
         if not isinstance(self.tiny_decoder_channels_last, bool):
             raise TypeError("decoder.tiny_decoder_channels_last must be a boolean")
         self.tiny_decoder_parallel_mode = self.tiny_decoder_parallel_mode.lower()
@@ -152,6 +151,8 @@ class InferenceConfig:
     # faster for CUDA D2H/H2D transfers; disable only on systems that cannot
     # reserve enough pinned host memory.
     stream_cache_pin_memory: bool = True
+    bounded_kv_staging: bool = False
+    fast_math: bool = False
 
     def validate(self) -> None:
         if isinstance(self.decoder, str):
