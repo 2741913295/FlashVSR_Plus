@@ -36,16 +36,15 @@ ckpts/*
 # Inference Outputs, Logs, Benchmarks & Scratch
 output/
 outputs/
+assets/
+examples/
 tests/
 triton_cache/
 *.log
 *.csv
 *.pdf
-!assets/*.pdf
 *.png
-!assets/*.png
 *.mp4
-!examples/*.mp4
 
 # Third-party build artifacts
 operators/Block-Sparse-Attention
